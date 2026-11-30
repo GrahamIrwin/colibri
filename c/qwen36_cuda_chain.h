@@ -1454,6 +1454,24 @@ static int q36cc_stage_banks(int hmax, int E) { return hmax > 0 && 2 * hmax <= E
  * brake starts off: on a T4 (64 % of the experts resident) it held a story at 78-79 % hits,
  * where the promotions reach 86-94 % and a token costs 7-17 % less; on an RTX 3070 about 2 %
  * either way. The variable, when set, wins; 0 brakes never. */
+/* When the host serves a hybrid layer's share: 1 once the next layer is recorded (the host
+ * records ahead while the device runs this one), 0 at once, before anything is recorded behind
+ * the layer's cc_wait_k. Under Windows' WDDM the command buffer holding that spinning kernel
+ * does not retire until the host writes its word, and recording the next layer behind it can
+ * block in cudaLaunchKernel: the host never serves, the GPU stays at 100 % and the answer stops
+ * (#2696; an RTX 4070 laptop past ~32k positions, sooner with lookup's verify rows; a gdb stack
+ * had the main thread in cudaLaunchKernel under q36cc_dm_layer). 0 there, 1 elsewhere;
+ * COLI_CUDA_CHAIN_SERVE_LAG sets it. */
+#ifdef _WIN32
+#define Q36CC_SERVE_LAG 0
+#else
+#define Q36CC_SERVE_LAG 1
+#endif
+static int q36cc_serve_lag(void) {
+    static int lag = -1;
+    if (lag < 0) { const char *e = getenv("COLI_CUDA_CHAIN_SERVE_LAG"); lag = e && *e ? atoi(e) != 0 : Q36CC_SERVE_LAG; }
+    return lag;
+}
 #define Q36CC_PROMOTE 4
 #define Q36CC_PROMO_HITS 75
 #define QT_CHG_LIST 512   /* residency changes read at once (the tier's ring holds as many) */
@@ -1860,9 +1878,11 @@ static int q36cc_stage_routed(Q36CChain *ch, Model *m, int i, int n) {
 static int q36cc_fetch_wait(Q36CChain *ch, int i) { return ch->dm_banks > 1 ? cc_fetch_wait_at(ch->dm_bank[i]) : cc_fetch_wait(); }
 static int q36cc_fetch_done(Q36CChain *ch, int i) { return ch->dm_banks > 1 ? cc_fetch_done_at(ch->dm_bank[i]) : cc_fetch_done(); }
 static void q36cc_dm_end(Q36CChain *ch) { if (ch->dm_held) { qt_chain_hold(0); ch->dm_held = 0; } }
+static int q36cc_dm_serve(Q36CChain *ch, Model *m, int i, int n, unsigned v);
 /* layer i's router, routing, shared expert and the device's experts; *v: the host's word
- * a hybrid layer waits for (0: none) */
-static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v) {
+ * a hybrid layer waits for (0: none). With no serve lag the host's share is served here,
+ * between the wait and the sum, and *served says so */
+static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v, int *served) {
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, I = c->inter;
     int ng = c->n_group > 1 && c->n_group <= E ? c->n_group : 1, io = i * n * K;
     CcRoute rp = {n, E, K, c->router_sigmoid ? 1 : 0, 0, E + ch->rgf[i], 0, 0, io, K, io, K, ng, ng > 1 ? c->topk_group : 1, 1, 1.f, 1.f, 0.f};
@@ -1898,6 +1918,10 @@ static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsig
     if (ok && stg) ok = q36cc_fetch_done(ch, i) && (ch->dm_routed || q36cc_stage_from(ch, m, i + 1, q36cc_banks(ch)));   /* the sum below reads no weights;
                                                                           * the next layer for this bank: q36cc_banks staged layers on */
     if (ok && *v) ok = cc_wait_host(ch->dm_hfl, 0, *v);
+    /* nothing recorded behind an unserved wait: not even the sum below (the stack of #2696's hang
+     * on Windows had the host in that launch) */
+    *served = 0;
+    if (ok && *v && !q36cc_serve_lag()) { ok = q36cc_dm_serve(ch, m, i, n, *v); *served = 1; }
     CcMoe ms = mp; ms.parts = 2; ms.h_off = *v ? 0 : -1;
     ok = ok && cc_moe(tab, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->dm_hy, &ms);
     ch->dm_steps++;
@@ -2171,11 +2195,12 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             if (ok && dm && routed_l && (n <= Q36CC_DM_ROWS || !dpart)) {   /* routed in the frame, the residents (and a prompt chunk's
                                                               * host pool) here; a hybrid layer's host share once the next is recorded */
                 unsigned v = 0;
+                int served = 0;
                 ch->dm_ran[i] = 1;
-                ok = q36cc_dm_layer(ch, m, l, i, n, &v);
+                ok = q36cc_dm_layer(ch, m, l, i, n, &v, &served);
                 if (!v) dm_ids_defer = 1;
                 if (ok && pend_v) ok = q36cc_dm_serve(ch, m, pend_i, n, pend_v);
-                pend_i = i; pend_v = v; routed = ch->dm_y; pending = 1;
+                pend_i = i; pend_v = served ? 0 : v; routed = ch->dm_y; pending = 1;
                 continue;
             }
             if (ok && routed_l) {
