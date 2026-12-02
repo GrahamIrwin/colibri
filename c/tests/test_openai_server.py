@@ -1776,6 +1776,40 @@ class GenerationMetricsTest(unittest.TestCase):
         self.assertIn("colibri_scheduler_engine_call_seconds_count 1\n", metrics)
 
 
+class ThinkBudgetTest(unittest.TestCase):
+    PROMPT = "<|im_start|>assistant\n<think>\n"
+
+    def run_turn(self, chunks, budget="3", prompt=PROMPT, maximum=100):
+        engine = ScriptedEngine(chunks=chunks, prompt_tokens=7)
+        server = APIServer(("127.0.0.1", 0), engine, "test")
+        self.addCleanup(server.server_close)
+        out = []
+        with patch.dict(os.environ, {"COLI_THINK_BUDGET": budget}):
+            stats = server.generate(prompt, maximum, 0, 1, out.append)
+        return engine, out, stats
+
+    def test_reasoning_past_the_budget_is_closed_and_answered(self):
+        engine, out, stats = self.run_turn(("a", "b", "c", "d"))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(engine.calls[1][0], self.PROMPT + "abc" + openai_server.THINK_CLOSER)
+        self.assertEqual(engine.calls[1][1], 96)             # the output left after the first call
+        self.assertEqual(out, ["a", "b", "c", openai_server.THINK_CLOSER, "a", "b", "c", "d"])
+        self.assertEqual((stats["completion_tokens"], stats["prompt_tokens"]), (8, 7))
+
+    def test_closed_reasoning_off_switch_and_other_prompts_run_once(self):
+        for chunks, budget, prompt in ((("a", "</th", "ink>", "x", "y"), "3", self.PROMPT),
+                                       (("a", "b", "c", "d"), "0", self.PROMPT),
+                                       (("a", "b", "c", "d"), "3", "no cue")):
+            with self.subTest(budget=budget, prompt=prompt):
+                engine, out, _ = self.run_turn(chunks, budget, prompt)
+                self.assertEqual(len(engine.calls), 1)
+                self.assertEqual(out, list(chunks))
+
+    def test_budget_keeps_half_the_output_for_the_answer(self):
+        self.assertEqual(openai_server.think_budget(self.PROMPT, 10, {}), 5)
+        self.assertEqual(openai_server.think_budget(self.PROMPT, 10, {"grammar": "g"}), 0)
+
+
 class SchedulerTest(unittest.TestCase):
     def test_engine_failure_is_not_a_completed_request(self):
         scheduler = GenerationScheduler()

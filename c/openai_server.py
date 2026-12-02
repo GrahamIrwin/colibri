@@ -5968,6 +5968,26 @@ def conversation_cache_slot(messages, kv_slots):
 # history before the new message, then the request to summarize), so the engine prefills
 # only the request: the state is the one the previous turn left.
 
+# Qwen's recipe for a thinking budget (its model cards): this line, then the model answers.
+THINK_CLOSER = ("\n\nConsidering the limited time by the user, I have to give the solution "
+                "based on the thinking directly now.\n" + THINK_CLOSE + "\n\n")
+
+
+def think_budget(prompt, max_tokens, kwargs):
+    """Tokens of reasoning a turn may spend before APIServer.generate closes the block:
+    COLI_THINK_BUDGET (16384; 0 turns it off), and never more than half the turn's output, so
+    the answer keeps room. Only for a prompt that ends on the opened <think> of a thinking
+    generation cue; a grammar, logprobs or prompt-echo turn is left as it is."""
+    if (not isinstance(prompt, str) or not prompt.endswith(THINK_OPEN + "\n") or kwargs.get("grammar")
+            or kwargs.get("logprobs") or kwargs.get("on_echo") is not None):
+        return 0
+    try:
+        budget = int(os.environ.get("COLI_THINK_BUDGET", "16384"))
+    except ValueError:
+        budget = 16384
+    return max(0, min(budget, (max_tokens or 0) // 2))
+
+
 COMPACT_NOTE = ("Summary of the earlier part of this conversation (its messages were removed "
                 "to fit the context window):\n\n")
 COMPACT_ASK = ("Summarize our conversation so far so that it can continue from your summary "
@@ -8661,6 +8681,39 @@ class APIServer(ThreadingHTTPServer):
         return modalities
 
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, *args, **kwargs):
+        """A model that loops in its reasoning (there is no presence penalty here) spends the
+        whole turn inside <think> and never answers: past think_budget() the block is closed
+        for it, with Qwen's own closing line, and the answer is generated after it."""
+        budget = think_budget(prompt, max_tokens, kwargs)
+        if not budget:
+            return self._generate(prompt, max_tokens, temperature, top_p, on_text, *args, **kwargs)
+        out, state = [], {"tail": "", "closed": False, "over": False}
+        caller_stopped = kwargs.get("stopped")
+
+        def feed(text):
+            out.append(text)
+            if not state["closed"]:
+                seen = state["tail"] + text
+                state["closed"] = THINK_CLOSE in seen
+                state["tail"] = seen[-8:]
+                state["over"] = not state["closed"] and len(out) >= budget
+            return on_text(text)
+
+        kwargs["stopped"] = lambda: state["over"] or bool(caller_stopped and caller_stopped())
+        stats = self._generate(prompt, max_tokens, temperature, top_p, feed, *args, **kwargs)
+        if not state["over"] or (caller_stopped and caller_stopped()):
+            return stats
+        print(f"[think] {len(out)} tokens of reasoning and no answer yet: closing it", file=sys.stderr)
+        on_text(THINK_CLOSER)
+        kwargs.update(stopped=caller_stopped, on_accept=None)   # the prompt was accepted once
+        more = self._generate(prompt + "".join(out) + THINK_CLOSER,
+                              max(1, max_tokens - stats["completion_tokens"]),
+                              temperature, top_p, on_text, *args, **kwargs)
+        more["completion_tokens"] += stats["completion_tokens"]
+        more["prompt_tokens"] = stats.get("prompt_tokens", 0)
+        return more
+
+    def _generate(self, prompt, max_tokens, temperature, top_p, on_text, *args, **kwargs):
         started = time.monotonic()
         first_output = False
 
