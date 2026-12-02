@@ -1779,13 +1779,14 @@ class GenerationMetricsTest(unittest.TestCase):
 class ThinkBudgetTest(unittest.TestCase):
     PROMPT = "<|im_start|>assistant\n<think>\n"
 
-    def run_turn(self, chunks, budget="3", prompt=PROMPT, maximum=100):
+    def run_turn(self, chunks, budget="3", prompt=PROMPT, maximum=100, context=None, **kwargs):
         engine = ScriptedEngine(chunks=chunks, prompt_tokens=7)
         server = APIServer(("127.0.0.1", 0), engine, "test")
+        server.context_limit = context
         self.addCleanup(server.server_close)
         out = []
         with patch.dict(os.environ, {"COLI_THINK_BUDGET": budget}):
-            stats = server.generate(prompt, maximum, 0, 1, out.append)
+            stats = server.generate(prompt, maximum, 0, 1, out.append, **kwargs)
         return engine, out, stats
 
     def test_reasoning_past_the_budget_is_closed_and_answered(self):
@@ -1796,7 +1797,7 @@ class ThinkBudgetTest(unittest.TestCase):
         self.assertEqual(out, ["a", "b", "c", openai_server.THINK_CLOSER, "a", "b", "c", "d"])
         self.assertEqual((stats["completion_tokens"], stats["prompt_tokens"]), (8, 7))
 
-    def test_closed_reasoning_off_switch_and_other_prompts_run_once(self):
+    def test_closed_reasoning_no_cap_and_other_prompts_run_once(self):
         for chunks, budget, prompt in ((("a", "</th", "ink>", "x", "y"), "3", self.PROMPT),
                                        (("a", "b", "c", "d"), "0", self.PROMPT),
                                        (("a", "b", "c", "d"), "3", "no cue")):
@@ -1805,9 +1806,35 @@ class ThinkBudgetTest(unittest.TestCase):
                 self.assertEqual(len(engine.calls), 1)
                 self.assertEqual(out, list(chunks))
 
-    def test_budget_keeps_half_the_output_for_the_answer(self):
-        self.assertEqual(openai_server.think_budget(self.PROMPT, 10, {}), 5)
-        self.assertEqual(openai_server.think_budget(self.PROMPT, 10, {"grammar": "g"}), 0)
+    def test_the_request_budget_wins_over_the_server_default(self):
+        engine, out, _ = self.run_turn(("a", "b", "c", "d"), budget="0", think_budget=2)
+        self.assertEqual(engine.calls[1][0], self.PROMPT + "ab" + openai_server.THINK_CLOSER)
+
+    def test_the_cap_shrinks_with_the_context_left_after_the_prompt(self):
+        # 7 prompt tokens in a 12-token context: 5 left, so at most 2 for reasoning
+        engine, out, _ = self.run_turn(("a", "b", "c", "d"), budget="0", context=12)
+        self.assertEqual(engine.calls[1][0], self.PROMPT + "ab" + openai_server.THINK_CLOSER)
+
+    def test_reasoning_that_repeats_itself_is_closed_before_any_cap(self):
+        block = "".join(f"step {i} checks the same thing again. " for i in range(8))
+        engine, out, _ = self.run_turn((block,) * 40, budget="0", maximum=1000)
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(engine.calls[1][0], self.PROMPT + block * 32 + openai_server.THINK_CLOSER)
+        self.assertFalse(openai_server.think_looping(block * 3 + "a new idea " * 40))
+
+    def test_request_budget_fields(self):
+        budget = openai_server.request_think_budget
+        self.assertIsNone(budget({}))
+        self.assertEqual(budget({"reasoning_effort": "low"}), 2048)
+        self.assertEqual(budget({"reasoning_effort": "xhigh"}), 0)
+        self.assertEqual(budget({"output_config": {"effort": "medium"}}), 8192)
+        self.assertEqual(budget({"thinking": {"type": "enabled", "budget_tokens": 5000}}), 5000)
+        self.assertEqual(budget({"think_budget": 7, "reasoning_effort": "low"}), 7)
+        with self.assertRaises(APIError):
+            budget({"think_budget": -1})
+        self.assertEqual(openai_server.think_cap(16384, 100), 50)
+        self.assertEqual(openai_server.think_cap(0, 100), 50)
+        self.assertEqual(openai_server.think_cap(10, 100), 10)
 
 
 class SchedulerTest(unittest.TestCase):

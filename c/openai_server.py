@@ -5973,19 +5973,39 @@ THINK_CLOSER = ("\n\nConsidering the limited time by the user, I have to give th
                 "based on the thinking directly now.\n" + THINK_CLOSE + "\n\n")
 
 
-def think_budget(prompt, max_tokens, kwargs):
-    """Tokens of reasoning a turn may spend before APIServer.generate closes the block:
-    COLI_THINK_BUDGET (16384; 0 turns it off), and never more than half the turn's output, so
-    the answer keeps room. Only for a prompt that ends on the opened <think> of a thinking
-    generation cue; a grammar, logprobs or prompt-echo turn is left as it is."""
-    if (not isinstance(prompt, str) or not prompt.endswith(THINK_OPEN + "\n") or kwargs.get("grammar")
-            or kwargs.get("logprobs") or kwargs.get("on_echo") is not None):
-        return 0
-    try:
-        budget = int(os.environ.get("COLI_THINK_BUDGET", "16384"))
-    except ValueError:
-        budget = 16384
-    return max(0, min(budget, (max_tokens or 0) // 2))
+# Reasoning tokens for each effort level; 0 = no fixed cap (the turn's room and the loop check
+# still apply).
+THINK_EFFORT = {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384, "xhigh": 0, "max": 0}
+
+
+def request_think_budget(body):
+    """The reasoning budget a request asks for, in tokens (0 = no fixed cap), or None for the
+    server's COLI_THINK_BUDGET: colibri's own `think_budget`, Anthropic's
+    `thinking.budget_tokens`, or an effort level (`reasoning_effort`, `output_config.effort`)."""
+    budget = body.get("think_budget")
+    if budget is not None:
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            raise APIError(400, "`think_budget` must be a non-negative integer.", "think_budget")
+        return budget
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and isinstance(thinking.get("budget_tokens"), int):
+        return max(0, thinking["budget_tokens"])
+    config = body.get("output_config")
+    effort = (config.get("effort") if isinstance(config, dict) else None) or body.get("reasoning_effort")
+    return THINK_EFFORT.get(effort)
+
+
+def think_looping(text, window=256, times=4):
+    """Reasoning caught in a loop: its last `window` characters already appeared, verbatim,
+    `times - 1` times before. Real reasoning moves on; a loop writes the same block again."""
+    return len(text) >= window * times and text.count(text[-window:]) >= times
+
+
+def think_cap(budget, room):
+    """Reasoning tokens a turn may spend: its budget (0 = none), and never more than half the
+    room the turn has for output, so the answer keeps the other half."""
+    half = max(1, (room or 0) // 2)
+    return min(budget, half) if budget else half
 
 
 COMPACT_NOTE = ("Summary of the earlier part of this conversation (its messages were removed "
@@ -8680,15 +8700,32 @@ class APIServer(ThreadingHTTPServer):
             modalities.append("image")
         return modalities
 
-    def generate(self, prompt, max_tokens, temperature, top_p, on_text, *args, **kwargs):
+    def generate(self, prompt, max_tokens, temperature, top_p, on_text, *args, think_budget=None,
+                 **kwargs):
         """A model that loops in its reasoning (there is no presence penalty here) spends the
-        whole turn inside <think> and never answers: past think_budget() the block is closed
-        for it, with Qwen's own closing line, and the answer is generated after it."""
-        budget = think_budget(prompt, max_tokens, kwargs)
-        if not budget:
+        whole turn inside <think> and never answers. A Qwen thinking turn is watched instead:
+        reasoning that repeats itself (think_looping) or runs past think_cap() -- the request's
+        budget (request_think_budget, else COLI_THINK_BUDGET), at most half the room left after
+        the prompt -- is closed for the model with Qwen's own line, and the answer generated
+        after it. A grammar, logprobs or prompt-echo turn is left as it is."""
+        if (not isinstance(prompt, str) or not prompt.endswith(THINK_OPEN + "\n") or kwargs.get("grammar")
+                or kwargs.get("logprobs") or kwargs.get("on_echo") is not None):
             return self._generate(prompt, max_tokens, temperature, top_p, on_text, *args, **kwargs)
-        out, state = [], {"tail": "", "closed": False, "over": False}
-        caller_stopped = kwargs.get("stopped")
+        if think_budget is None:
+            try:
+                think_budget = max(0, int(os.environ.get("COLI_THINK_BUDGET", "16384")))
+            except ValueError:
+                think_budget = 16384
+        out, state = [], {"tail": "", "closed": False, "why": None,
+                          "cap": think_cap(think_budget, max_tokens)}
+        caller_stopped, caller_accept = kwargs.get("stopped"), kwargs.get("on_accept")
+
+        def accepted(info=None):
+            used, limit = (info or {}).get("prompt_tokens"), getattr(self, "context_limit", None)
+            if used and limit:
+                state["cap"] = think_cap(think_budget, min(max_tokens, limit - used))
+            if caller_accept is not None:
+                return caller_accept(info)
 
         def feed(text):
             out.append(text)
@@ -8696,14 +8733,20 @@ class APIServer(ThreadingHTTPServer):
                 seen = state["tail"] + text
                 state["closed"] = THINK_CLOSE in seen
                 state["tail"] = seen[-8:]
-                state["over"] = not state["closed"] and len(out) >= budget
+                if state["closed"] or state["why"]:
+                    return on_text(text)
+                if len(out) >= state["cap"]:
+                    state["why"] = f"{len(out)} tokens of reasoning, the cap for this turn"
+                elif len(out) % 32 == 0 and think_looping("".join(out)):
+                    state["why"] = f"the reasoning repeats itself ({len(out)} tokens)"
             return on_text(text)
 
-        kwargs["stopped"] = lambda: state["over"] or bool(caller_stopped and caller_stopped())
+        kwargs.update(stopped=lambda: bool(state["why"]) or bool(caller_stopped and caller_stopped()),
+                      on_accept=accepted)
         stats = self._generate(prompt, max_tokens, temperature, top_p, feed, *args, **kwargs)
-        if not state["over"] or (caller_stopped and caller_stopped()):
+        if not state["why"] or (caller_stopped and caller_stopped()):
             return stats
-        print(f"[think] {len(out)} tokens of reasoning and no answer yet: closing it", file=sys.stderr)
+        print(f"[think] {state['why']}: closing it and answering", file=sys.stderr)
         on_text(THINK_CLOSER)
         kwargs.update(stopped=caller_stopped, on_accept=None)   # the prompt was accepted once
         more = self._generate(prompt + "".join(out) + THINK_CLOSER,
@@ -9997,6 +10040,7 @@ class APIHandler(BaseHTTPRequestHandler):
             sys.stderr.flush()
         maximum, temperature, top_p, grammar, _requested_stop_sequences = generation_options(
             body, self.server.max_tokens)
+        think = request_think_budget(body)
         family = family_by_id(ARCH)
         if grammar is not None and not family.capabilities.grammar_payload:
             # sibling engines speak the 6-field SUBMIT header only; sending the
@@ -10093,7 +10137,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                    self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                    self.client_disconnected, grammar=grammar, think_budget=think, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     **({"on_accept": fits} if fit else {}),
                     **({"audio": audio} if audio else {}),
@@ -10347,7 +10391,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                    self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                    self.client_disconnected, grammar=grammar, think_budget=think, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
@@ -10389,7 +10433,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 channels = chat_channels(stop_filter.feed) if chat else None   # Muse Spark's messages first
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                    self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
+                    self.client_disconnected, grammar=grammar, think_budget=think, stopped=stop_filter.stopped,
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
                     **_engine_extension_args(engine_k))
@@ -10780,6 +10824,9 @@ class APIHandler(BaseHTTPRequestHandler):
         translated = {"messages": messages, "max_tokens": body.get("max_tokens"),
                       "temperature": body.get("temperature"), "top_p": body.get("top_p"),
                       "stream": body.get("stream", False), "cache_slot": body.get("cache_slot")}
+        think = request_think_budget(body)
+        if think is not None:
+            translated["think_budget"] = think
         if tools:
             translated["tools"] = tools
         if tool_choice is not None:
@@ -10799,6 +10846,7 @@ class APIHandler(BaseHTTPRequestHandler):
                              add_generation_prompt=True, image=None, client_stops=()):
         maximum, temperature, top_p, grammar, _stop_sequences = generation_options(
             body, self.server.max_tokens)
+        think = request_think_budget(body)
         # Same policy as /v1/chat/completions: `body` is the translated OpenAI-shaped
         # request with no `stop`, so this resolves to the family's implicit role
         # boundaries. The client's `stop_sequences` are added to them, not swapped in:
@@ -10881,7 +10929,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 channels = chat_channels(stop_filter.feed)   # Muse Spark's messages first
                 stats = self.server.generate(
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                    self.client_disconnected, grammar=grammar, stopped=generation_stopped,
+                    self.client_disconnected, grammar=grammar, think_budget=think, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     **({"image": image} if image is not None else {}))
                 if channels:
@@ -11037,7 +11085,7 @@ class APIHandler(BaseHTTPRequestHandler):
             channels = chat_channels(stop_filter.feed)   # Muse Spark's messages first
             stats = self.server.generate(
                 prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                lambda: not connected[0], grammar=grammar, stopped=generation_stopped,
+                lambda: not connected[0], grammar=grammar, think_budget=think, stopped=generation_stopped,
                 **({"on_tool": sideband.feed} if sideband.enabled else {}),
                 **({"image": image} if image is not None else {}))
             if channels:
