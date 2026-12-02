@@ -43,6 +43,7 @@ def server(engine):
                               scheduler=types.SimpleNamespace(observe_timing=lambda *a: None),
                               note_prompt_size=lambda *a, **k: None)
     s.await_fresh_engine = lambda old, timeout=None: srv.APIServer.await_fresh_engine(s, old, timeout)
+    s._generate = lambda *a, **k: srv.APIServer._generate(s, *a, **k)   # generate() watches for loops around it
     return s
 
 
