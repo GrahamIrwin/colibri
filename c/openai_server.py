@@ -10257,6 +10257,7 @@ class APIHandler(BaseHTTPRequestHandler):
         (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
          stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
             self._generation_request_options(body, chat))
+        think_tokens = request_think_budget(body)   # validated above, before any compaction
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
