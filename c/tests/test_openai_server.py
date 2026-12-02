@@ -1764,7 +1764,7 @@ class GenerationMetricsTest(unittest.TestCase):
         self.assertIn("colibri_scheduler_engine_call_seconds_count 2\n", metrics)
 
     def test_failure_after_output_keeps_both_observations(self):
-        def generate(prompt, maximum, temperature, top_p, on_text):
+        def generate(prompt, maximum, temperature, top_p, on_text, **kwargs):
             on_text("partial")
             raise RuntimeError("failed after output")
         with patch.object(self.server.engine, "generate", side_effect=generate), \
@@ -1820,7 +1820,22 @@ class ThinkBudgetTest(unittest.TestCase):
         engine, out, _ = self.run_turn((block,) * 40, budget="0", maximum=1000)
         self.assertEqual(len(engine.calls), 2)
         self.assertEqual(engine.calls[1][0], self.PROMPT + block * 32 + openai_server.THINK_CLOSER)
-        self.assertFalse(openai_server.think_looping(block * 3 + "a new idea " * 40))
+        self.assertFalse(openai_server.looping([block * 3, "a new idea " * 40], 4))
+
+    def test_an_answer_that_repeats_itself_is_stopped_as_cut(self):
+        block = "".join(f"line {i} of the same answer again. " for i in range(8))
+        engine, out, stats = self.run_turn((block,) * 40, prompt="no cue", maximum=1000)
+        self.assertEqual((len(engine.calls), len(out)), (1, 32))
+        self.assertTrue(stats["length_limited"])
+        _, out, stats = self.run_turn(("x",) * 40, prompt="no cue", maximum=1000)
+        self.assertEqual((len(out), stats["length_limited"]), (40, False))
+
+    def test_the_answer_after_a_closed_block_is_watched_too(self):
+        block = "".join(f"line {i} of the same answer again. " for i in range(8))
+        engine, out, stats = self.run_turn((block,) * 40, think_budget=2, maximum=1000)
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(out, [block, block, openai_server.THINK_CLOSER] + [block] * 32)
+        self.assertTrue(stats["length_limited"])
 
     def test_request_budget_fields(self):
         budget = openai_server.request_think_budget
