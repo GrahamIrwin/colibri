@@ -69,14 +69,14 @@ def conversation(topic):
     return [{"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": prose(topic)},
             {"role": "assistant", "content": "Noted: " + prose(topic + 1)},
-            {"role": "user", "content": f"Write function {topic}."},   # v2.2.0 reuses a summary across
-            # conversations whose last messages match (dev: #2468): each test's differ
+            {"role": "user", "content": "Write the function."},
             {"role": "assistant", "content": "```\n" + CODE + "\n```"},
             {"role": "user", "content": "Now fix the bug in it."}]
 
 
 class CompactionOnTheEngineCount(unittest.TestCase):
-    def setUp(cls):   # a gateway a test: v2.2.0's ratio learns from every prompt, summaries too
+    @classmethod
+    def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         tmp = Path(cls.tmp.name)
         (tmp / "config.json").write_text(json.dumps({"model_type": "glm_moe_dsa"}), encoding="utf-8")
@@ -117,11 +117,13 @@ class CompactionOnTheEngineCount(unittest.TestCase):
                                {"role": "user", "content": prose(0) + " " + prose(1)}],
                   "max_tokens": 16})
 
-    def tearDown(cls):
+    @classmethod
+    def tearDownClass(cls):
         cls.server.terminate()
         cls.server.wait(timeout=5)
         cls.tmp.cleanup()
 
+    @classmethod
     def post(cls, body, stream=False):
         body = dict(body, stream=stream, model=cls.model)
         req = urllib.request.Request(cls.base + "/chat/completions", json.dumps(body).encode(),
@@ -164,8 +166,7 @@ class CompactionOnTheEngineCount(unittest.TestCase):
                             "context_compaction": "auto"}, stream=True)
         marks = [e for e in events if "compaction" in e]
         self.assertEqual(len(marks), 1)
-        # v2.2.0's summarizer may note a message it could not fit after the summary (dev: #2468)
-        self.assertTrue(marks[0]["compaction"]["summary"].startswith(SUMMARY))
+        self.assertEqual(marks[0]["compaction"]["summary"], SUMMARY)
         text = "".join(c["delta"].get("content", "") for e in events for c in e.get("choices", []))
         self.assertEqual(text, "Noted, turn answered.")     # one answer: the refused turn sent nothing
         self.check(self.prompts()[start:], 20)
