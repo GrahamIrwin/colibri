@@ -73,9 +73,11 @@ A client that only takes a command line: `python3 /home/me/colibri/c/coli mcp`.
 | `stop` | none | stops the configured server and its engine |
 | `status` | none | the configuration (model, engine, backend, environment), install progress, server state (`stopped`, `loading`, `ready`), the browser, OpenAI and Anthropic URLs, the API `model_id`, tok/s of the last answer |
 | `logs` | `which` (`server`, `install`, `build`), `lines` | the tail of that log |
+| `delegate` | `task`, `files`, `kind` (`digest`, `triage`, `generate`, `draft`), `max_tokens` (default 2048), `thinking` (default false) | the answer of the model the server runs, with the model, files, bytes read, prompt and answer tokens and seconds |
 
 Results carry the data twice, as JSON text in `content` and as
-`structuredContent`. A tool that cannot do what was asked returns a result
+`structuredContent` (`delegate`'s `content` is its answer as plain text, the
+numbers on a last line). A tool that cannot do what was asked returns a result
 with `isError: true` and the reason (for example `start` before anything is
 installed); malformed calls get a JSON-RPC error (`-32602` for an unknown tool
 or a bad argument, `-32601` for an unknown method).
@@ -94,6 +96,30 @@ ones continue.
 With `wait_seconds`, and a `progressToken` in the request's `_meta`, the call
 sends `notifications/progress` while it waits (bytes during the download, a
 step count before).
+
+### Delegating to the local model
+
+`delegate` lets the assistant hand chores to the model colibri serves: the
+server reads the files itself and sends them to the gateway's
+`/v1/chat/completions`, and only the answer comes back, so a long log or source
+file costs the assistant the answer's tokens instead of the file's. `kind`
+picks the instructions: `digest` (summarize, answer questions, which tests
+failed and why), `triage` (which files or lines match), `generate`
+(boilerplate, tests, translations), `draft` (commit messages, docs); `digest`
+and `triage` send the files with line numbers. Nothing is written to disk.
+
+- Files must be text, under the server's working directory or the temp folder
+  (the client's permission to call the tool is not permission to read the whole
+  disk). Command output goes through a file: save it there first.
+- The server's port comes from the run configuration (8000 without one); the
+  model id from its `/v1/models`. With no server answering, the result says so.
+- A prompt over the context comes back as the gateway's error with both
+  numbers; nothing is cut silently. An answer cut by `max_tokens` ends with
+  `[cut off at max_tokens]`.
+- It streams, sending `notifications/progress` every 2 s while the model
+  writes; a long prompt reads for a while before the first one.
+
+Claude Code: `claude mcp add --scope user colibri -- python /path/to/colibri/c/mcp_server.py`.
 
 ## A typical session
 

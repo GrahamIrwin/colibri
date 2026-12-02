@@ -6,12 +6,14 @@ child process on stdin/stdout, which is how a client runs it. Tools that would
 build or download are exercised with their effects mocked; nothing here
 fetches anything.
 """
+import http.server
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -127,7 +129,7 @@ class Protocol(unittest.TestCase):
         tools = self.x.reply(1)["result"]["tools"]
         names = [t["name"] for t in tools]
         self.assertEqual(names, ["detect_hardware", "recommend_models", "install", "start", "stop",
-                                 "status", "logs"])
+                                 "status", "logs", "delegate"])
         for tool in tools:
             self.assertTrue(tool["description"])
             self.assertEqual(tool["inputSchema"]["type"], "object")
@@ -148,7 +150,8 @@ class Protocol(unittest.TestCase):
 
     def test_argument_validation(self):
         cases = [("nope", {}), ("logs", {"lines": "ten"}), ("logs", {"which": "kernel"}),
-                 ("logs", {"lines": 0}), ("status", {"extra": 1}), ("install", {"port": True})]
+                 ("logs", {"lines": 0}), ("status", {"extra": 1}), ("install", {"port": True}),
+                 ("delegate", {}), ("delegate", {"task": "x", "files": "a.txt"})]
         for number, (name, args) in enumerate(cases, 1):
             with self.subTest(name=name, args=args):
                 self.x.send(request(number, "tools/call", {"name": name, "arguments": args}))
@@ -261,6 +264,76 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.x.reply(2)["result"], {})
 
 
+class FakeGateway(http.server.BaseHTTPRequestHandler):
+    """/v1/models and a streamed /v1/chat/completions; keeps the last request body."""
+    bodies = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        data = json.dumps({"object": "list", "data": [{"id": "fake-model"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        self.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event in ({"choices": [{"delta": {"content": "Line 2 "}}]},
+                      {"choices": [{"delta": {"content": "has the bug."}, "finish_reason": "stop"}]},
+                      {"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 6}}):
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+class Delegate(unittest.TestCase):
+    """delegate: the files read here, sent to the gateway, only the answer back."""
+    setUp = Protocol.setUp
+
+    def gateway(self):
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGateway)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}/v1"
+
+    def call(self, args, msg_id=1):
+        self.x.send(request(msg_id, "tools/call", {"name": "delegate", "arguments": args}))
+        return self.x.reply(msg_id)["result"]
+
+    def test_reads_the_file_and_returns_the_answer(self):
+        log = Path(self.tmp.name) / "run.log"
+        log.write_text("ok\nboom\n", encoding="utf-8")
+        FakeGateway.bodies.clear()
+        with mock.patch.object(mcp_server, "_gateway_base", return_value=self.gateway()):
+            result = self.call({"task": "Which line fails?", "files": [str(log)]})
+        self.assertFalse(result["isError"])
+        text = result["content"][0]["text"]
+        self.assertTrue(text.startswith("Line 2 has the bug."))
+        self.assertIn("model fake-model", text)
+        self.assertIn("answer_tokens 6", text)
+        body = FakeGateway.bodies[-1]
+        self.assertEqual(body["model"], "fake-model")
+        self.assertFalse(body["enable_thinking"])
+        self.assertIn("    2| boom", body["messages"][1]["content"])     # digest numbers the lines
+
+    def test_refuses_files_outside_the_working_and_temp_folders(self):
+        outside = os.path.join(os.path.abspath(os.sep), "colibri-delegate-outside.txt")
+        result = self.call({"task": "x", "files": [outside]})
+        self.assertTrue(result["isError"])
+        self.assertIn("reads files under", result["content"][0]["text"])
+
+    def test_says_so_when_no_server_answers(self):
+        with mock.patch.object(mcp_server, "_gateway_base", return_value="http://127.0.0.1:9/v1"):
+            result = self.call({"task": "x"})
+        self.assertTrue(result["isError"])
+        self.assertIn("no colibri server answers", result["content"][0]["text"])
+
+
 class StdioRoundTrip(unittest.TestCase):
     """The way a client runs it: a child process, one JSON message per line."""
 
@@ -280,7 +353,7 @@ class StdioRoundTrip(unittest.TestCase):
         replies = [json.loads(line) for line in out.splitlines()]
         self.assertEqual([r["id"] for r in replies], [1, 2, 3])     # stdout carries JSON only
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "colibri")
-        self.assertEqual(len(replies[1]["result"]["tools"]), 7)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 8)
         self.assertFalse(replies[2]["result"]["isError"])
         self.assertIn("colibri MCP server", err)                     # diagnostics on stderr
 
