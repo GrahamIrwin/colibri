@@ -53,11 +53,10 @@ INSTRUCTIONS = (
     "detect_hardware, recommend_models, install (a background job: follow it with status), "
     "start, then give the user the browser URL from the result. stop shuts the server down. "
     "Downloads are tens to hundreds of GB: confirm the model with the user before install. "
-    "delegate hands chores to the model colibri serves, which reads the files itself so they never "
-    "enter your context: long files, logs and test output (save command output to a file first), "
-    "finding which files or lines matter, boilerplate, tests and translations, drafts of commit "
-    "messages and docs. Keep debugging, design and security work yourself, and check its answers: "
-    "it is a smaller model than you.")
+    "Use delegate only when the user asks for the local model (\"use delegate\", \"have the local "
+    "model read ...\"), never on your own: it can start a model, which takes this machine's memory. "
+    "Asked, it reads the files itself so they never enter your context (save command output to a "
+    "file first); check its answers, it is a smaller model than you.")
 
 # delegate: the system prompt for each kind of chore
 DELEGATE_KINDS = {
@@ -133,7 +132,8 @@ TOOLS = [
                              "lines": {"type": "integer", "minimum": 1, "maximum": 5000,
                                        "default": 100}})},
     {"name": "delegate", "title": "Ask the local model",
-     "description": ("Hand a chore to the model colibri is serving. It reads the files itself and "
+     "description": ("Only when the user asks for the local model: hand a chore to the model colibri "
+                     "is serving. It reads the files itself and "
                      "returns only its answer, so the files never enter your context. kind: digest "
                      "(summarize or answer questions about files, logs, test output), triage (which "
                      "files or lines match), generate (boilerplate, tests, translations), draft "
