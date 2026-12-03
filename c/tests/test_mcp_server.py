@@ -327,6 +327,38 @@ class Delegate(unittest.TestCase):
         self.assertTrue(result["isError"])
         self.assertIn("reads files under", result["content"][0]["text"])
 
+    def models_file(self, model_dir):
+        (Path(self.tmp.name) / "delegate.json").write_text(json.dumps(
+            {"coder": {"dir": model_dir, "start": "launch coder", "about": "code"}}), encoding="utf-8")
+
+    def test_model_arg(self):
+        for line in ['python coli web --no-browser --model "C:\\m\\a b" --ctx 1', "coli serve --model /m/x --gpu auto",
+                     "coli serve --model=/m/x"]:
+            with self.subTest(line=line):
+                self.assertTrue(mcp_server._model_arg(line))
+        self.assertEqual(mcp_server._model_arg('x --model "C:\\m\\a b" y'), os.path.normcase(os.path.realpath("C:\\m\\a b")))
+        self.assertIsNone(mcp_server._model_arg("coli serve --port 8000"))
+
+    def test_models_from_delegate_json(self):
+        self.models_file(self.tmp.name)
+        self.x.send(request(1, "tools/list"))
+        tool = next(t for t in self.x.reply(1)["result"]["tools"] if t["name"] == "delegate")
+        self.assertIn("coder (code)", tool["inputSchema"]["properties"]["model"]["description"])
+        result = self.call({"task": "x", "model": "writer"}, msg_id=2)
+        self.assertTrue(result["isError"])
+        self.assertIn("has: coder", result["content"][0]["text"])
+
+    def test_a_model_already_serving_is_not_started_again(self):
+        self.models_file(self.tmp.name)
+        want = os.path.normcase(os.path.realpath(self.tmp.name))
+        with mock.patch.object(mcp_server, "_gateway_base", return_value=self.gateway()), \
+             mock.patch.object(mcp_server, "_served_dir", return_value=want), \
+             mock.patch.object(mcp_server.subprocess, "Popen") as popen:
+            result = self.call({"task": "x", "model": "coder"})
+        self.assertFalse(result["isError"])
+        popen.assert_not_called()
+        self.assertIn("model coder", result["content"][0]["text"])
+
     def test_says_so_when_no_server_answers(self):
         with mock.patch.object(mcp_server, "_gateway_base", return_value="http://127.0.0.1:9/v1"):
             result = self.call({"task": "x"})

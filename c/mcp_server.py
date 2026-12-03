@@ -19,9 +19,11 @@ Tools, all thin wrappers over setup_flow.py (the same code `coli setup` runs):
 Run it with `coli mcp`, or `python3 c/mcp_server.py`. docs/MCP_SERVER.md has
 the client configuration.
 """
+import copy
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -143,7 +146,11 @@ TOOLS = [
          "kind": {"type": "string", "enum": list(DELEGATE_KINDS), "default": "digest"},
          "max_tokens": {"type": "integer", "minimum": 16, "maximum": 32768, "default": 2048},
          "thinking": {"type": "boolean", "default": False,
-                      "description": "let the model reason before answering (slower)"}},
+                      "description": "let the model reason before answering (slower)"},
+         "model": {"type": "string",
+                   "description": "a model named in delegate.json in the setup folder, started first "
+                                  "when another one is serving (minutes: group tasks by model); "
+                                  "default: whichever is serving"}},
          required=("task",))},
 ]
 
@@ -424,10 +431,90 @@ def _delegate_files(paths, numbered):
     return parts, total
 
 
+def _delegate_models():
+    """delegate.json in the setup folder: {"name": {"dir": model folder, "start": command line that
+    serves it on the gateway's port, "about": what it is good at}}; {} without one."""
+    try:
+        with open(os.path.join(setup_flow.setup_home(), "delegate.json"), encoding="utf-8") as handle:
+            models = json.load(handle)
+        return models if isinstance(models, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _model_arg(command_line):
+    match = re.search(r'--model[ =]("([^"]+)"|(\S+))', command_line or "")
+    return os.path.normcase(os.path.realpath(match.group(2) or match.group(3))) if match else None
+
+
+def _served_dir(port):
+    """The --model folder of the process listening on the port; None when nothing listens.
+    ponytail: Windows only (PowerShell); for Linux, ui/models.py's gateway_proc reads /proc."""
+    if os.name != "nt":
+        raise ToolError("switching models is only set up on Windows: start the model yourself")
+    script = (f"$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | "
+              "Select-Object -First 1; if ($c) { (Get-CimInstance Win32_Process -Filter "
+              "\"ProcessId=$($c.OwningProcess)\").CommandLine }")
+    try:
+        line = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True,
+                              text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _model_arg(line)
+
+
+def _gateway_idle(base):
+    """No turn in flight or queued (ui/models.py's gw_idle)."""
+    try:
+        with urllib.request.urlopen(base[:-len("/v1")] + "/health", timeout=5) as reply:
+            scheduler = json.load(reply).get("scheduler") or {}
+        return scheduler.get("active", 0) + scheduler.get("queued", 0) == 0
+    except urllib.error.HTTPError as error:
+        return error.code == 503
+    except (OSError, ValueError):
+        return True
+
+
+def _ensure_model(name, base, notify):
+    """Start delegate.json's model `name` when another one serves; the seconds it took (0: none)."""
+    models = _delegate_models()
+    spec = models.get(name)
+    if not isinstance(spec, dict) or not spec.get("dir") or not spec.get("start"):
+        raise ToolError(f"no model {name!r} in {os.path.join(setup_flow.setup_home(), 'delegate.json')}"
+                        f" (has: {', '.join(models) or 'none'})")
+    port = int(urllib.parse.urlsplit(base).port or 80)
+    want = os.path.normcase(os.path.realpath(spec["dir"]))
+    if _served_dir(port) == want:
+        return 0
+    if not _gateway_idle(base):
+        raise ToolError("the local model is answering another request: try again when it is done")
+    started = time.monotonic()
+    flags, info = 0, None
+    if os.name == "nt":         # its own minimized window, as the launcher runs: closing it stops the model
+        info = subprocess.STARTUPINFO()
+        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        info.wShowWindow = 7    # SW_SHOWMINNOACTIVE
+        flags = subprocess.CREATE_NEW_CONSOLE
+    subprocess.Popen(spec["start"], shell=True, creationflags=flags, startupinfo=info,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while time.monotonic() - started < 1200:
+        time.sleep(5)
+        notify(None, None, f"starting {name}: {time.monotonic() - started:.0f} s")
+        if _served_dir(port) != want:
+            continue
+        try:
+            with urllib.request.urlopen(base + "/models", timeout=5):
+                return round(time.monotonic() - started, 1)
+        except (OSError, ValueError):
+            pass
+    raise ToolError(f"{name} did not start within 20 minutes: see its window or the server log")
+
+
 def tool_delegate(args, notify):
     kind = args.get("kind", "digest")
     parts, total = _delegate_files(args.get("files") or [], kind in ("digest", "triage"))
     base = _gateway_base()
+    switched = _ensure_model(args["model"], base, notify) if args.get("model") else 0
     try:
         with urllib.request.urlopen(base + "/models", timeout=5) as reply:
             model = json.load(reply)["data"][0]["id"]
@@ -467,9 +554,25 @@ def tool_delegate(args, notify):
     text = "".join(answer).strip() or "(no answer)"
     if finish == "length":
         text += "\n\n[cut off at max_tokens]"
-    return {"answer": text, "model": model, "files": len(parts), "bytes_read": total,
-            "prompt_tokens": usage.get("prompt_tokens"), "answer_tokens": usage.get("completion_tokens"),
-            "seconds": round(time.monotonic() - started, 1)}
+    result = {"answer": text, "model": args.get("model") or model, "files": len(parts), "bytes_read": total,
+              "prompt_tokens": usage.get("prompt_tokens"), "answer_tokens": usage.get("completion_tokens"),
+              "seconds": round(time.monotonic() - started, 1)}
+    if switched:
+        result["model_start_seconds"] = switched
+    return result
+
+
+def tools_list():
+    """TOOLS, with delegate.json's models named in delegate's `model` argument."""
+    models = _delegate_models()
+    if not models:
+        return TOOLS
+    tools = copy.deepcopy(TOOLS)
+    model = next(t for t in tools if t["name"] == "delegate")["inputSchema"]["properties"]["model"]
+    model["description"] += ". Models: " + "; ".join(
+        f"{name} ({spec.get('about', '')})" if isinstance(spec, dict) and spec.get("about") else name
+        for name, spec in models.items())
+    return tools
 
 
 HANDLERS = {"detect_hardware": tool_detect_hardware, "recommend_models": tool_recommend_models,
@@ -547,7 +650,7 @@ class Server:
         elif method == "ping":
             self.result(msg_id, {})
         elif method == "tools/list":
-            self.result(msg_id, {"tools": TOOLS})
+            self.result(msg_id, {"tools": tools_list()})
         elif method == "tools/call":
             # Keep EOF draining limited to calls still in flight, rather than
             # retaining every completed worker for the lifetime of the session.

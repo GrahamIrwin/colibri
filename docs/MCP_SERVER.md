@@ -73,7 +73,7 @@ A client that only takes a command line: `python3 /home/me/colibri/c/coli mcp`.
 | `stop` | none | stops the configured server and its engine |
 | `status` | none | the configuration (model, engine, backend, environment), install progress, server state (`stopped`, `loading`, `ready`), the browser, OpenAI and Anthropic URLs, the API `model_id`, tok/s of the last answer |
 | `logs` | `which` (`server`, `install`, `build`), `lines` | the tail of that log |
-| `delegate` | `task`, `files`, `kind` (`digest`, `triage`, `generate`, `draft`), `max_tokens` (default 2048), `thinking` (default false) | the answer of the model the server runs, with the model, files, bytes read, prompt and answer tokens and seconds |
+| `delegate` | `task`, `files`, `kind` (`digest`, `triage`, `generate`, `draft`), `max_tokens` (default 2048), `thinking` (default false), `model` (a name from `delegate.json`) | the answer of the model the server runs, with the model, files, bytes read, prompt and answer tokens and seconds |
 
 Results carry the data twice, as JSON text in `content` and as
 `structuredContent` (`delegate`'s `content` is its answer as plain text, the
@@ -118,6 +118,28 @@ and `triage` send the files with line numbers. Nothing is written to disk.
   `[cut off at max_tokens]`.
 - It streams, sending `notifications/progress` every 2 s while the model
   writes; a long prompt reads for a while before the first one.
+
+To let the assistant pick the model for a task, list the models in
+`delegate.json` in the setup folder (`COLI_SETUP_HOME`): a name for each, its
+model folder, the command line that serves it on the gateway's port, and what
+it is good for. `tools/list` names them in `delegate`'s `model` argument.
+
+```json
+{
+  "general": {"dir": "C:\\models\\qwen36\\model", "start": "C:\\launchers\\colibri.cmd 3 quiet",
+              "about": "the fastest: reading, triage and drafts"},
+  "coder":   {"dir": "C:\\models\\qwen3-coder\\model", "start": "C:\\launchers\\colibri.cmd 7 quiet",
+              "about": "code and tests"}
+}
+```
+
+When the folder another model was started with (its `--model`, read from the
+process listening on the port) is not the one asked for, and no request is in
+flight, `delegate` runs `start` in a minimized window of its own and waits for
+the new model to answer (up to 20 minutes), reporting progress; the answer then
+carries `model_start_seconds`. The command must stop the running model first
+(a launcher that stops the old one does). Switching reads the port's process
+with PowerShell: Windows only for now.
 
 Claude Code: `claude mcp add --scope user colibri -- python /path/to/colibri/c/mcp_server.py`.
 
