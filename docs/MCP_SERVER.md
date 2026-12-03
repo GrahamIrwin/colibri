@@ -106,7 +106,9 @@ file costs the assistant the answer's tokens instead of the file's. `kind`
 picks the instructions: `digest` (summarize, answer questions, which tests
 failed and why), `triage` (which files or lines match), `generate`
 (boilerplate, tests, translations), `draft` (commit messages, docs); `digest`
-and `triage` send the files with line numbers. Nothing is written to disk.
+and `triage` send the files with line numbers. Nothing is written to disk. The
+server's instructions tell the assistant to use it only when the user asks for
+the local model: it can start a model, which takes the machine's memory.
 
 - Files must be text, under the server's working directory or the temp folder
   (the client's permission to call the tool is not permission to read the whole
