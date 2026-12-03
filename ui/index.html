@@ -1838,15 +1838,18 @@ async function generate(cont){
      stay in every request: they are rendered at the top of the prompt, and dropping them (or
      tool_choice "none", which drops them too) would change the prompt from its first token,
      and the server would read it all again. Past WEB_ROUNDS a call gets "no more searches"
-     as its result instead. Not on a continued turn. */
+     as its result instead. A round that would end the turn with no answer (still calling past
+     the limit, or a call written inside the reasoning, which the server does not parse) gets
+     one more round without the tools: the model has to answer, and the prompt is read again.
+     Not on a continued turn. */
   const webOn=!!(ST.web&&WEBOK&&!cont);const msgs=hist.map(apiMsg);
   if(webOn){msgs.unshift({role:'system',content:webSystem()});a.steps=[];a.sources=[]}
   const body={model,messages:msgs,temperature:ST.temp,enable_thinking:!!ST.reason,...(ST.reason?{reasoning_effort:ST.effort||'high'}:{}),stream:true,stream_options:{include_usage:true}};
   if(ST.maxTok)body.max_completion_tokens=ST.maxTok;
   if(HEALTH&&HEALTH.kv_slots>1)body.cache_slot=ST.slot;if(HEALTH&&HEALTH.context_compaction)body.context_compaction='auto';
-  let outTot=0,sawUsage=false;
+  let outTot=0,sawUsage=false,closing=false;
   try{for(let round=0;;round++){
-    const useTools=webOn;if(useTools){body.tools=WEB_TOOLS;body.tool_choice='auto'}
+    const useTools=webOn&&!closing;if(useTools){body.tools=WEB_TOOLS;body.tool_choice='auto'}else{delete body.tools;delete body.tool_choice}
     const calls=[];let roundText='',roundReason='';finish=null;usage=null;
     if(round&&a.reasoning&&!a.reasoning.endsWith('\n\n'))a.reasoning+='\n\n';
     const r=await fetch(url('/v1/chat/completions'),{method:'POST',headers:H(),body:JSON.stringify(body),signal:ctl.signal});
@@ -1870,7 +1873,9 @@ async function generate(cont){
     if(ended)rd.cancel().catch(()=>{});
     if(usage){sawUsage=true;outTot+=usage.completion_tokens||0}
     const live=calls.filter(c=>c&&c.name);
-    if(!(useTools&&live.length)||round>=WEB_ROUNDS+1)break;
+    if(useTools&&(live.length?round>=WEB_ROUNDS+1:finish==='stop'&&!roundText.trim())){closing=true;
+      if(a.content&&!a.content.endsWith('\n'))a.content+='\n\n';phase='reading';setPill('reading','Legge i risultati');repaint();continue}
+    if(!(useTools&&live.length))break;
     /* the round as the model wrote it (so the server's saved state still matches), then the results */
     msgs.push({role:'assistant',content:roundText,...(roundReason.trim()?{reasoning_content:roundReason}:{}),tool_calls:live.map((c,i)=>({id:c.id||`call_${round}_${i}`,type:'function',function:{name:c.name,arguments:c.args||'{}'}}))});
     phase='tool';setPill('tool','Cerca sul web');if(M.token===t)setAnim('read');
