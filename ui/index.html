@@ -1589,6 +1589,7 @@ function liveMd(el){const segs=[],caret=document.createElement('span');caret.cla
 
 /* ================================================= web search (SearXNG on the engine's machine, via /web/*) */
 let WEBOK=false,CITE=null;const WEB_ROUNDS=3;
+const WEB_LAST='No more searches or page reads are possible for this answer. Answer my question now from the results above, citing the sources by number, and say what you could not find. Answer in the language of my question.';
 const WEB_TOOLS=[{type:'function',function:{name:'search',description:'Search the web. Use it for recent facts, news, prices, versions, dates, or when you are not sure of something. Returns numbered results with title, link and snippet.',parameters:{type:'object',properties:{query:{type:'string',description:'the search: a few words, in the language that fits best'}},required:['query']}}},
   {type:'function',function:{name:'open',description:'Read the text of a web page (cut to a few thousand characters). Use it on a link from the results when the snippet is not enough.',parameters:{type:'object',properties:{url:{type:'string',description:'the link to read'}},required:['url']}}}];
 const webSystem=()=>`Today is ${new Date().toLocaleDateString('en-US',{weekday:'long',day:'numeric',month:'long',year:'numeric'})}. You have two tools: search (a web search) and open (reads a page). Your memory is old and can be wrong: for people, projects, companies, products, numbers, dates, news or any fact worth checking, call search before answering, with a query you choose. Do not search for greetings, questions about yourself, calculations, creative writing or general explanations. Cite a source by its number in square brackets, for example [1], only if that number is among the results you received; with no results write no numbers. Always answer in the language of the user's last message, whatever language the search results are in.`;
@@ -1838,10 +1839,9 @@ async function generate(cont){
      stay in every request: they are rendered at the top of the prompt, and dropping them (or
      tool_choice "none", which drops them too) would change the prompt from its first token,
      and the server would read it all again. Past WEB_ROUNDS a call gets "no more searches"
-     as its result instead. A round that would end the turn with no answer (still calling past
-     the limit, or a call written inside the reasoning, which the server does not parse) gets
-     one more round without the tools: the model has to answer, and the prompt is read again.
-     Not on a continued turn. */
+     as its result, and a user turn (WEB_LAST) asks for the answer now; so does a round that
+     parsed no call and wrote no answer (the call went inside the reasoning). Without it the
+     turn ended there with nothing shown. Not on a continued turn. */
   const webOn=!!(ST.web&&WEBOK&&!cont);const msgs=hist.map(apiMsg);
   if(webOn){msgs.unshift({role:'system',content:webSystem()});a.steps=[];a.sources=[]}
   const body={model,messages:msgs,temperature:ST.temp,enable_thinking:!!ST.reason,...(ST.reason?{reasoning_effort:ST.effort||'high'}:{}),stream:true,stream_options:{include_usage:true}};
@@ -1849,7 +1849,7 @@ async function generate(cont){
   if(HEALTH&&HEALTH.kv_slots>1)body.cache_slot=ST.slot;if(HEALTH&&HEALTH.context_compaction)body.context_compaction='auto';
   let outTot=0,sawUsage=false,closing=false;
   try{for(let round=0;;round++){
-    const useTools=webOn&&!closing;if(useTools){body.tools=WEB_TOOLS;body.tool_choice='auto'}else{delete body.tools;delete body.tool_choice}
+    const useTools=webOn;if(useTools){body.tools=WEB_TOOLS;body.tool_choice='auto'}
     const calls=[];let roundText='',roundReason='';finish=null;usage=null;
     if(round&&a.reasoning&&!a.reasoning.endsWith('\n\n'))a.reasoning+='\n\n';
     const r=await fetch(url('/v1/chat/completions'),{method:'POST',headers:H(),body:JSON.stringify(body),signal:ctl.signal});
@@ -1873,13 +1873,14 @@ async function generate(cont){
     if(ended)rd.cancel().catch(()=>{});
     if(usage){sawUsage=true;outTot+=usage.completion_tokens||0}
     const live=calls.filter(c=>c&&c.name);
-    if(useTools&&(live.length?round>=WEB_ROUNDS+1:finish==='stop'&&!roundText.trim())){closing=true;
-      if(a.content&&!a.content.endsWith('\n'))a.content+='\n\n';phase='reading';setPill('reading','Legge i risultati');repaint();continue}
-    if(!(useTools&&live.length))break;
-    /* the round as the model wrote it (so the server's saved state still matches), then the results */
-    msgs.push({role:'assistant',content:roundText,...(roundReason.trim()?{reasoning_content:roundReason}:{}),tool_calls:live.map((c,i)=>({id:c.id||`call_${round}_${i}`,type:'function',function:{name:c.name,arguments:c.args||'{}'}}))});
-    phase='tool';setPill('tool','Cerca sul web');if(M.token===t)setAnim('read');
-    for(const [i,c] of live.entries()){const res=round<WEB_ROUNDS?await runWebTool(c,a,ctl.signal):'Search limit reached for this answer: answer now with what you found, citing the sources.';repaint();msgs.push({role:'tool',tool_call_id:c.id||`call_${round}_${i}`,name:c.name,content:res})}
+    if(!useTools||closing)break;
+    if(live.length){
+      /* the round as the model wrote it (so the server's saved state still matches), then the results */
+      msgs.push({role:'assistant',content:roundText,...(roundReason.trim()?{reasoning_content:roundReason}:{}),tool_calls:live.map((c,i)=>({id:c.id||`call_${round}_${i}`,type:'function',function:{name:c.name,arguments:c.args||'{}'}}))});
+      phase='tool';setPill('tool','Cerca sul web');if(M.token===t)setAnim('read');
+      for(const [i,c] of live.entries()){const res=round<WEB_ROUNDS?await runWebTool(c,a,ctl.signal):'Search limit reached for this answer: answer now with what you found, citing the sources.';repaint();msgs.push({role:'tool',tool_call_id:c.id||`call_${round}_${i}`,name:c.name,content:res})}}
+    else if(roundText.trim()||finish!=='stop'&&finish!=='tool_calls')break;
+    if(round>=WEB_ROUNDS||!live.length){closing=true;msgs.push({role:'user',content:WEB_LAST})}
     if(a.content&&!a.content.endsWith('\n'))a.content+='\n\n';
     phase='reading';setPill('reading','Legge i risultati');repaint()}
     a.finish=finish||'incomplete';
